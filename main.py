@@ -88,16 +88,6 @@ POKE_REACTIONS = [
     "( ˘•ω•˘ )",
 ]
 
-HUMAN_SHORT_ACK = ["等下", "我看看", "嗯", "看到", "稍等"]
-PAUSE_SPLIT_TOKENS = ["，", "。", "！", "？", "~", "…"]
-REPLY_DELAY_CFG = {
-    "base_per_char": (0.045, 0.085),
-    "jitter": (0.25, 1.2),
-    "max_delay": 7.5,
-}
-CHUNK_SEND_PROB = 0.22
-ACK_BEFORE_REPLY_PROB = 0.12
-
 
 @register("astrbot_plugin_alive", "张安若", "让机器人更活人", "0.5.1")
 class HumanLike(Star):
@@ -124,9 +114,6 @@ class HumanLike(Star):
 
         self.quote_enabled = bool(cfg.get("quote_enabled", False))
         self.quote_prob = float(cfg.get("quote_prob", 0.12))
-
-        self.human_delay_enabled = bool(cfg.get("human_delay_enabled", True))
-        self.chunk_send_enabled = bool(cfg.get("chunk_send_enabled", True))
 
         self._message_flags = {}
         self._chat_state = {}
@@ -192,23 +179,32 @@ class HumanLike(Star):
         stripped = text.strip()
         return bool(stripped.startswith("/")) or bool(stripped.startswith("#"))
 
-    def _detect_mood(self, text: str) -> str:
-        if any(word in text for word in ["哈", "笑", "好玩", "有意思", "离谱", "绷", "蚌", "哈哈"]):
+    def _detect_mood(self, text: str, user_text: str = "") -> str:
+        combined = f"{text} {user_text}"
+
+        if any(word in combined for word in ["哈哈", "好玩", "有意思", "开心", "谢谢", "感谢", "嗨", "你好", "太棒", "不错", "真不错"]):
             return "happy"
-        if any(word in text for word in ["不知道", "也许", "可能", "感觉", "好像", "呢", "嗯", "哦", "其实", "我想想"]):
-            return "confused"
-        if any(word in text for word in ["啊", "哇", "什么", "居然", "竟然", "！！"]):
-            return "surprised"
-        if any(word in text for word in ["唉", "算了", "无所谓", "随便", "罢了", "烦"]):
+
+        if any(word in combined for word in ["唉", "算了", "无所谓", "随便", "罢了", "烦", "难过", "伤心", "不开心", "不舒服"]):
             return "sad"
+
+        if any(word in combined for word in ["啊", "哇", "居然", "竟然", "震惊", "真的假的", "！！", "！！！", "有点意外"]):
+            return "surprised"
+
+        if any(word in combined for word in ["不知道", "也许", "可能", "感觉", "好像", "其实", "我想想", "想想", "不确定"]):
+            return "confused"
+
+        if self._contains_question_like(user_text) or "?" in user_text:
+            return "calm"
+
         return "calm"
 
-    def _pick_emoji(self, text: str) -> str:
-        mood = self._detect_mood(text)
+    def _pick_emoji(self, text: str, user_text: str = "") -> str:
+        mood = self._detect_mood(text, user_text)
         return random.choice(EMOJI_MAP.get(mood, EMOJI_MAP["calm"]))
 
-    def _pick_kaomoji(self, text: str) -> str:
-        mood = self._detect_mood(text)
+    def _pick_kaomoji(self, text: str, user_text: str = "") -> str:
+        mood = self._detect_mood(text, user_text)
         if random.random() < 0.15:
             mood = "embarrassed"
         return random.choice(KAOMOJI_MAP.get(mood, KAOMOJI_MAP["calm"]))
@@ -289,96 +285,6 @@ class HumanLike(Star):
             return False
         return random.random() < self.quote_prob
 
-    def _calc_reply_delay(self, text: str, state: dict | None = None) -> float:
-        if not text:
-            return 0
-
-        per_char = random.uniform(*REPLY_DELAY_CFG["base_per_char"])
-        jitter = random.uniform(*REPLY_DELAY_CFG["jitter"])
-
-        delay = len(text) * per_char + jitter
-
-        if len(text) <= 4:
-            delay *= 0.65
-
-        if state and state.get("last_user_ts"):
-            since = time.monotonic() - float(state["last_user_ts"])
-
-            if since < 2:
-                delay += random.uniform(0.5, 1.4)
-            elif since > 30:
-                delay *= 0.7
-
-        return min(delay, REPLY_DELAY_CFG["max_delay"])
-
-    def _split_chunks(self, text: str) -> list[str]:
-        if len(text) < 12:
-            return [text]
-
-        chunks = []
-        buf = ""
-
-        for ch in text:
-            buf += ch
-
-            if ch in PAUSE_SPLIT_TOKENS and len(buf.strip()) >= 4:
-                chunks.append(buf.strip())
-                buf = ""
-
-        if buf.strip():
-            chunks.append(buf.strip())
-
-        if len(chunks) <= 1:
-            return [text]
-
-        merged = []
-        temp = ""
-
-        for item in chunks:
-            if len(temp + item) < 10:
-                temp += item
-            else:
-                if temp:
-                    merged.append(temp)
-                temp = item
-
-        if temp:
-            merged.append(temp)
-
-        return merged
-
-    async def _send_humanized_reply(self, event: AstrMessageEvent, text: str):
-        state = self._get_state(event)
-
-        if not text.strip():
-            return
-
-        if random.random() < ACK_BEFORE_REPLY_PROB and len(text) > 14:
-            await asyncio.sleep(random.uniform(0.6, 1.5))
-            await event.send(MessageChain([Plain(random.choice(HUMAN_SHORT_ACK))]))
-
-        delay = self._calc_reply_delay(text, state)
-
-        if self.human_delay_enabled:
-            await asyncio.sleep(delay)
-
-        if (
-            self.chunk_send_enabled
-            and len(text) >= 18
-            and random.random() < CHUNK_SEND_PROB
-        ):
-            chunks = self._split_chunks(text)
-
-            for i, chunk in enumerate(chunks):
-                await event.send(MessageChain([Plain(chunk)]))
-
-                if i < len(chunks) - 1:
-                    await asyncio.sleep(random.uniform(0.5, 1.8))
-
-            return
-
-        await event.send(MessageChain([Plain(text)]))
-
     def _get_text_components(self, result) -> list[str]:
         if not result or not getattr(result, "chain", None):
             return []
@@ -386,6 +292,29 @@ class HumanLike(Star):
 
     def _safe_text(self, text: str) -> str:
         return text.strip()
+
+    def _decorate_human_reply(self, text: str) -> str:
+        if not text:
+            return text
+        if random.random() < 0.45:
+            return f"{random.choice(HUMAN_FILLS)}，{text}"
+        return text
+
+    def _build_poke_role_reply(self, event: AstrMessageEvent) -> str:
+        state = self._get_state(event)
+        user_text = state.get("last_user_text", "")
+        now = time.monotonic()
+
+        if self._contains_question_like(user_text):
+            return random.choice(["嗯？", "我看看", "先等等"])
+
+        if state.get("last_bot_ts") and now - float(state["last_bot_ts"]) < 8:
+            return random.choice(["嗯", "先等等", "我想想", "对"])
+
+        if len(user_text) >= 8:
+            return random.choice(["嗯", "哦", "我想想", "对"])
+
+        return random.choice(HUMAN_FILLS)
 
     def _build_send_target(self, event: AstrMessageEvent):
         group_id = getattr(event.message_obj, "group_id", None)
@@ -446,37 +375,29 @@ class HumanLike(Star):
             )[0]
 
             if behavior == "text":
-                await self._send_through_client(event, random.choice(HUMAN_REGRET_REPLIES))
+                reply = self._decorate_human_reply(random.choice(HUMAN_REGRET_REPLIES))
+                await event.send(MessageChain([Plain(reply)]))
             elif behavior == "typo_admit":
-                await self._send_through_client(event, random.choice(TYPO_ADMIT))
+                reply = self._decorate_human_reply(random.choice(TYPO_ADMIT))
+                await event.send(MessageChain([Plain(reply)]))
                 await asyncio.sleep(random.uniform(1, 2.5))
-                await self._send_through_client(event, original_text)
+                await event.send(MessageChain([Plain(self._decorate_human_reply(original_text))]))
             elif behavior == "emoji":
-                await self._send_through_client(event, random.choice(REGRET_EMOJIS))
+                await event.send(MessageChain([Plain(random.choice(REGRET_EMOJIS))]))
             elif behavior == "redo_short":
                 short = original_text[: max(len(original_text) // 3, 5)]
-                await self._send_through_client(event, short + "...")
+                await event.send(MessageChain([Plain(self._decorate_human_reply(short + "..."))]))
         except Exception as e:
             logger.warning(f"[alive] 撤回流程失败: {e}")
 
     async def _do_poke(self, event: AstrMessageEvent):
         await asyncio.sleep(random.uniform(1, 3))
         try:
-            from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import AiocqhttpMessageEvent
-
-            if not isinstance(event, AiocqhttpMessageEvent):
-                return
-
-            client = event.bot
-            user_id = event.get_sender_id()
-            group_id = getattr(event.message_obj, "group_id", None)
-            if group_id:
-                await client.api.call_action("send_poke", group_id=int(group_id), user_id=int(user_id))
-            else:
-                await client.api.call_action("friend_poke", user_id=int(user_id))
-            logger.info(f"[alive] 主动戳人：{user_id}")
+            reply = random.choice(HUMAN_FILLS)
+            await event.send(MessageChain([Plain(reply)]))
+            logger.info(f"[alive] 主动戳人文本消息已发送：{reply}")
         except Exception as e:
-            logger.warning(f"[alive] 主动戳人失败: {e}")
+            logger.warning(f"[alive] 主动戳人文本消息发送失败: {e}")
 
     @filter.on_decorating_result()
     async def maybe_typo(self, event: AstrMessageEvent):
@@ -503,7 +424,7 @@ class HumanLike(Star):
 
     @filter.on_decorating_result()
     async def maybe_emoji_kaomoji(self, event: AstrMessageEvent):
-        self._update_context(event)
+        state = self._update_context(event)
         if event.get_platform_name() != "aiocqhttp":
             return
 
@@ -512,12 +433,14 @@ class HumanLike(Star):
         if not text_components:
             return
 
+        user_text = state.get("last_user_text", "")
+
         for index, text in enumerate(text_components):
             suffix = ""
             if self.kaomoji_enabled and random.random() < self.kaomoji_prob:
-                suffix = " " + self._pick_kaomoji(text)
+                suffix = " " + self._pick_kaomoji(text, user_text)
             elif self.emoji_enabled and random.random() < self.emoji_prob:
-                suffix = self._pick_emoji(text)
+                suffix = self._pick_emoji(text, user_text)
 
             if suffix:
                 result.chain[index].text = text + suffix
@@ -589,25 +512,11 @@ class HumanLike(Star):
 
     @filter.on_decorating_result()
     async def humanize_delivery(self, event: AstrMessageEvent):
-        if event.get_platform_name() != "aiocqhttp":
-            return
-
-        result = event.get_result()
-        text_components = self._get_text_components(result)
-
-        if not text_components:
-            return
-
-        if any("CQ:reply" in component for component in text_components):
-            return
-
-        final_text = "".join(text_components).strip()
-
-        if not final_text:
-            return
-
-        result.chain = []
-        asyncio.create_task(self._send_humanized_reply(event, final_text))
+        """
+        不再接管消息发送，直接交给 AstrBot / QQBot 原生发送逻辑。
+        这样可以避免自定义停顿、分段与原始消息链路冲突。
+        """
+        return
 
     @filter.on_decorating_result()
     async def on_poke_received(self, event: AstrMessageEvent):
@@ -622,5 +531,11 @@ class HumanLike(Star):
                 await asyncio.sleep(random.uniform(0.5, 2))
                 await event.send(MessageChain([Plain(random.choice(POKE_REACTIONS))]))
                 logger.info("[alive] 被戳反应已发送")
+
+                if random.random() < 0.75:
+                    await asyncio.sleep(random.uniform(0.6, 1.5))
+                    role_reply = self._build_poke_role_reply(event)
+                    await event.send(MessageChain([Plain(role_reply)]))
+                    logger.info(f"[alive] 被戳角色逻辑反应已发送：{role_reply}")
         except Exception:
             pass

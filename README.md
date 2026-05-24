@@ -36,6 +36,8 @@ https://github.com/anrrow2002-ctrl/astrbot_plugin_alive
 
 ## 注意事项
 
+- 已移除消息停顿和分段发送，回复改为交由 AstrBot / QQBot 原生发送逻辑处理。
+
 - 仅支持 `aiocqhttp` 平台。
 - 被戳反应需要 `aiocqhttp` 透传 notice 事件。
 - 概率配置可调，默认值可直接使用。
