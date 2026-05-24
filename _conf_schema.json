@@ -77,5 +77,17 @@
     "description": "引用回复概率",
     "type": "float",
     "default": 0.12
+  },
+  "human_delay_enabled": {
+    "description": "开启拟人输入延迟",
+    "type": "bool",
+    "default": true,
+    "hint": "让回复像有输入/思考时间"
+  },
+  "chunk_send_enabled": {
+    "description": "开启分段发送",
+    "type": "bool",
+    "default": true,
+    "hint": "长消息会按停顿分段发出"
   }
 }

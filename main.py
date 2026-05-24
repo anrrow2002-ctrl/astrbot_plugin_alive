@@ -1,5 +1,6 @@
 import asyncio
 import random
+import time
 
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, filter
@@ -87,8 +88,18 @@ POKE_REACTIONS = [
     "( ˘•ω•˘ )",
 ]
 
+HUMAN_SHORT_ACK = ["等下", "我看看", "嗯", "看到", "稍等"]
+PAUSE_SPLIT_TOKENS = ["，", "。", "！", "？", "~", "…"]
+REPLY_DELAY_CFG = {
+    "base_per_char": (0.045, 0.085),
+    "jitter": (0.25, 1.2),
+    "max_delay": 7.5,
+}
+CHUNK_SEND_PROB = 0.22
+ACK_BEFORE_REPLY_PROB = 0.12
 
-@register("astrbot_plugin_alive", "张安若", "让机器人更活人", "0.5.0")
+
+@register("astrbot_plugin_alive", "张安若", "让机器人更活人", "0.5.1")
 class HumanLike(Star):
     def __init__(self, context: Context, config: dict | None = None):
         super().__init__(context)
@@ -114,7 +125,72 @@ class HumanLike(Star):
         self.quote_enabled = bool(cfg.get("quote_enabled", False))
         self.quote_prob = float(cfg.get("quote_prob", 0.12))
 
+        self.human_delay_enabled = bool(cfg.get("human_delay_enabled", True))
+        self.chunk_send_enabled = bool(cfg.get("chunk_send_enabled", True))
+
         self._message_flags = {}
+        self._chat_state = {}
+
+    def _get_state(self, event: AstrMessageEvent):
+        platform = event.get_platform_name()
+        group_id = getattr(event.message_obj, "group_id", None)
+        convo_key = (
+            platform,
+            str(group_id) if group_id else "private",
+            str(event.get_sender_id()),
+        )
+        if convo_key not in self._chat_state:
+            self._chat_state[convo_key] = {
+                "turns": 0,
+                "last_user_text": "",
+                "last_user_ts": 0.0,
+                "last_bot_ts": 0.0,
+                "last_poke_ts": 0.0,
+                "last_quote_ts": 0.0,
+                "last_regret_ts": 0.0,
+            }
+        return self._chat_state[convo_key]
+
+    def _update_context(self, event: AstrMessageEvent):
+        state = self._get_state(event)
+        now = time.monotonic()
+        user_text = getattr(event, "message_str", "") or ""
+        state["turns"] += 1
+        state["last_user_text"] = user_text.strip()
+        state["last_user_ts"] = now
+        return state
+
+    def _mark_bot_action(self, event: AstrMessageEvent, action: str = "bot"):
+        state = self._get_state(event)
+        now = time.monotonic()
+        state["last_bot_ts"] = now
+        if action != "bot":
+            state[f"last_{action}_ts"] = now
+
+    def _contains_question_like(self, text: str) -> bool:
+        if "?" in text:
+            return True
+        return any(
+            token in text
+            for token in [
+                "吗",
+                "呢",
+                "怎么",
+                "为什么",
+                "怎么了",
+                "谁",
+                "哪",
+                "多少",
+                "有没有",
+                "能不能",
+                "要不要",
+                "是不是",
+            ]
+        )
+
+    def _is_command_like(self, text: str) -> bool:
+        stripped = text.strip()
+        return bool(stripped.startswith("/")) or bool(stripped.startswith("#"))
 
     def _detect_mood(self, text: str) -> str:
         if any(word in text for word in ["哈", "笑", "好玩", "有意思", "离谱", "绷", "蚌", "哈哈"]):
@@ -137,14 +213,171 @@ class HumanLike(Star):
             mood = "embarrassed"
         return random.choice(KAOMOJI_MAP.get(mood, KAOMOJI_MAP["calm"]))
 
-    def _should_regret(self, text: str) -> bool:
+    def _should_regret(self, text: str, state: dict | None = None) -> bool:
+        state = state or {}
+        user_text = state.get("last_user_text", "")
+        now = time.monotonic()
+
+        if self._contains_question_like(user_text):
+            return False
+
         if any(trigger in text for trigger in REGRET_TRIGGERS):
-            return random.random() < 0.55
-        if len(text) > 80:
-            return random.random() < 0.12
-        if any(token in text for token in ["！", "啊", "哎", "唉", "好吧", "行吧"]):
-            return random.random() < 0.04
-        return random.random() < self.regret_prob
+            chance = 0.5
+        elif len(text) > 80:
+            chance = 0.12
+        elif any(token in text for token in ["！", "啊", "哎", "唉", "好吧", "行吧"]):
+            chance = 0.04
+        else:
+            chance = self.regret_prob
+
+        if state.get("last_bot_ts") and now - float(state["last_bot_ts"]) < 10:
+            chance *= 0.45
+
+        if state.get("last_regret_ts") and now - float(state["last_regret_ts"]) < 60:
+            chance *= 0.3
+
+        if len(user_text) >= 2 and len(user_text) < 12:
+            chance *= 0.85
+
+        return random.random() < chance
+
+    def _should_poke(self, event: AstrMessageEvent, state: dict) -> bool:
+        user_text = state.get("last_user_text", "")
+        now = time.monotonic()
+        if not user_text or self._is_command_like(user_text):
+            return False
+        if state.get("turns", 0) < 2:
+            return False
+        if state.get("last_poke_ts") and now - float(state["last_poke_ts"]) < 35:
+            return False
+        if state.get("last_bot_ts") and now - float(state["last_bot_ts"]) < 8:
+            return False
+        if state.get("last_user_ts") and now - float(state["last_user_ts"]) < 7:
+            return False
+        if state.get("last_user_ts") and now - float(state["last_user_ts"]) > 35:
+            return False
+
+        score = 0
+        if self._contains_question_like(user_text):
+            score += 1
+        if any(token in user_text for token in ["你好", "嗨", "在吗", "你在吗", "谢谢", "好的", "嗯", "哦", "嘛"]):
+            score += 1
+        if len(user_text) >= 8:
+            score += 1
+        if any(token in user_text for token in ["你", "我", "他", "她", "它", "这个", "那个"]):
+            score += 1
+
+        if score < 2:
+            return False
+
+        return random.random() < self.poke_prob * 1.6
+
+    def _should_quote(self, event: AstrMessageEvent, state: dict) -> bool:
+        user_text = state.get("last_user_text", "")
+        now = time.monotonic()
+        if not user_text or self._is_command_like(user_text):
+            return False
+        if state.get("turns", 0) < 2:
+            return False
+        if len(user_text) < 4:
+            return False
+        if state.get("last_quote_ts") and now - float(state["last_quote_ts"]) < 90:
+            return False
+        if state.get("last_bot_ts") and now - float(state["last_bot_ts"]) < 6:
+            return False
+        if not (self._contains_question_like(user_text) or any(token in user_text for token in ["你", "我", "这个", "那个", "这", "那", "怎么", "为什么", "是不是", "可以吗", "要不要"])):
+            return False
+        return random.random() < self.quote_prob
+
+    def _calc_reply_delay(self, text: str, state: dict | None = None) -> float:
+        if not text:
+            return 0
+
+        per_char = random.uniform(*REPLY_DELAY_CFG["base_per_char"])
+        jitter = random.uniform(*REPLY_DELAY_CFG["jitter"])
+
+        delay = len(text) * per_char + jitter
+
+        if len(text) <= 4:
+            delay *= 0.65
+
+        if state and state.get("last_user_ts"):
+            since = time.monotonic() - float(state["last_user_ts"])
+
+            if since < 2:
+                delay += random.uniform(0.5, 1.4)
+            elif since > 30:
+                delay *= 0.7
+
+        return min(delay, REPLY_DELAY_CFG["max_delay"])
+
+    def _split_chunks(self, text: str) -> list[str]:
+        if len(text) < 12:
+            return [text]
+
+        chunks = []
+        buf = ""
+
+        for ch in text:
+            buf += ch
+
+            if ch in PAUSE_SPLIT_TOKENS and len(buf.strip()) >= 4:
+                chunks.append(buf.strip())
+                buf = ""
+
+        if buf.strip():
+            chunks.append(buf.strip())
+
+        if len(chunks) <= 1:
+            return [text]
+
+        merged = []
+        temp = ""
+
+        for item in chunks:
+            if len(temp + item) < 10:
+                temp += item
+            else:
+                if temp:
+                    merged.append(temp)
+                temp = item
+
+        if temp:
+            merged.append(temp)
+
+        return merged
+
+    async def _send_humanized_reply(self, event: AstrMessageEvent, text: str):
+        state = self._get_state(event)
+
+        if not text.strip():
+            return
+
+        if random.random() < ACK_BEFORE_REPLY_PROB and len(text) > 14:
+            await asyncio.sleep(random.uniform(0.6, 1.5))
+            await event.send(MessageChain([Plain(random.choice(HUMAN_SHORT_ACK))]))
+
+        delay = self._calc_reply_delay(text, state)
+
+        if self.human_delay_enabled:
+            await asyncio.sleep(delay)
+
+        if (
+            self.chunk_send_enabled
+            and len(text) >= 18
+            and random.random() < CHUNK_SEND_PROB
+        ):
+            chunks = self._split_chunks(text)
+
+            for i, chunk in enumerate(chunks):
+                await event.send(MessageChain([Plain(chunk)]))
+
+                if i < len(chunks) - 1:
+                    await asyncio.sleep(random.uniform(0.5, 1.8))
+
+            return
+
+        await event.send(MessageChain([Plain(text)]))
 
     def _get_text_components(self, result) -> list[str]:
         if not result or not getattr(result, "chain", None):
@@ -247,6 +480,7 @@ class HumanLike(Star):
 
     @filter.on_decorating_result()
     async def maybe_typo(self, event: AstrMessageEvent):
+        self._update_context(event)
         if not self.typo_enabled or event.get_platform_name() != "aiocqhttp":
             return
         if random.random() > self.typo_prob:
@@ -269,6 +503,7 @@ class HumanLike(Star):
 
     @filter.on_decorating_result()
     async def maybe_emoji_kaomoji(self, event: AstrMessageEvent):
+        self._update_context(event)
         if event.get_platform_name() != "aiocqhttp":
             return
 
@@ -290,6 +525,7 @@ class HumanLike(Star):
 
     @filter.on_decorating_result()
     async def maybe_regret(self, event: AstrMessageEvent):
+        state = self._update_context(event)
         if not self.regret_enabled or event.get_platform_name() != "aiocqhttp":
             return
         if self._message_flags.get(event):
@@ -305,19 +541,21 @@ class HumanLike(Star):
             return
 
         if self.regret_mode == "smart":
-            if not self._should_regret(original):
+            if not self._should_regret(original, state):
                 return
         elif random.random() > self.regret_prob:
             return
 
         result.chain = []
+        self._mark_bot_action(event, "regret")
         asyncio.create_task(self._apply_regret(event, original))
 
     @filter.on_decorating_result()
     async def maybe_quote(self, event: AstrMessageEvent):
+        state = self._update_context(event)
         if not self.quote_enabled or event.get_platform_name() != "aiocqhttp":
             return
-        if random.random() > self.quote_prob:
+        if not self._should_quote(event, state):
             return
 
         result = event.get_result()
@@ -335,16 +573,41 @@ class HumanLike(Star):
         for index, text in enumerate(text_components):
             if text:
                 result.chain[index].text = f"[CQ:reply,id={message_id}]" + text
+                self._mark_bot_action(event, "quote")
                 logger.info(f"[alive] 引用回复：{message_id}")
                 return
 
     @filter.on_decorating_result()
     async def maybe_poke(self, event: AstrMessageEvent):
+        state = self._update_context(event)
         if not self.poke_enabled or event.get_platform_name() != "aiocqhttp":
             return
-        if random.random() > self.poke_prob:
+        if not self._should_poke(event, state):
             return
+        self._mark_bot_action(event, "poke")
         asyncio.create_task(self._do_poke(event))
+
+    @filter.on_decorating_result()
+    async def humanize_delivery(self, event: AstrMessageEvent):
+        if event.get_platform_name() != "aiocqhttp":
+            return
+
+        result = event.get_result()
+        text_components = self._get_text_components(result)
+
+        if not text_components:
+            return
+
+        if any("CQ:reply" in component for component in text_components):
+            return
+
+        final_text = "".join(text_components).strip()
+
+        if not final_text:
+            return
+
+        result.chain = []
+        asyncio.create_task(self._send_humanized_reply(event, final_text))
 
     @filter.on_decorating_result()
     async def on_poke_received(self, event: AstrMessageEvent):
