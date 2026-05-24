@@ -1,0 +1,7 @@
+name: astrbot_plugin_alive
+author: 张安若
+desc: 让机器人更像真人，带有打错字、撤回、emoji、颜文字、主动戳人和引用回复。
+version: 0.5.0
+repo: https://github.com/anrrow2002-ctrl/astrbot_plugin_alive
+support_platforms:
+  - aiocqhttp

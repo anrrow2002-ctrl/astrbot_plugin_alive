@@ -1,0 +1,81 @@
+{
+  "typo_enabled": {
+    "description": "开启打错字功能",
+    "type": "bool",
+    "default": true,
+    "hint": "让机器人偶尔打错字并自我纠正"
+  },
+  "typo_prob": {
+    "description": "打错字概率",
+    "type": "float",
+    "default": 0.06,
+    "hint": "0~1，建议 0.04~0.1"
+  },
+  "regret_enabled": {
+    "description": "开启撤回消息功能",
+    "type": "bool",
+    "default": true,
+    "hint": "说了不该说的话或说太多时会撤回"
+  },
+  "regret_mode": {
+    "description": "撤回模式",
+    "type": "string",
+    "default": "smart",
+    "hint": "smart=智能判断内容是否该撤；random=固定概率随机撤"
+  },
+  "regret_prob": {
+    "description": "随机撤回概率（仅 random 模式有效）",
+    "type": "float",
+    "default": 0.025,
+    "hint": "0~1，建议 0.02~0.05"
+  },
+  "emoji_enabled": {
+    "description": "开启情绪匹配 emoji",
+    "type": "bool",
+    "default": true
+  },
+  "emoji_prob": {
+    "description": "emoji 出现概率",
+    "type": "float",
+    "default": 0.12,
+    "hint": "0~1"
+  },
+  "kaomoji_enabled": {
+    "description": "开启颜文字",
+    "type": "bool",
+    "default": false,
+    "hint": "(≧▽≦) 这类颜文字，与 emoji 互斥，颜文字优先"
+  },
+  "kaomoji_prob": {
+    "description": "颜文字出现概率",
+    "type": "float",
+    "default": 0.06
+  },
+  "poke_enabled": {
+    "description": "开启主动戳人",
+    "type": "bool",
+    "default": true
+  },
+  "poke_prob": {
+    "description": "主动戳人概率",
+    "type": "float",
+    "default": 0.03
+  },
+  "poke_react": {
+    "description": "被戳时做出反应",
+    "type": "bool",
+    "default": true,
+    "hint": "需要 aiocqhttp 平台支持 notice 事件透传"
+  },
+  "quote_enabled": {
+    "description": "开启引用回复",
+    "type": "bool",
+    "default": false,
+    "hint": "机器人有概率引用用户消息进行回复"
+  },
+  "quote_prob": {
+    "description": "引用回复概率",
+    "type": "float",
+    "default": 0.12
+  }
+}
