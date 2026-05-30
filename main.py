@@ -90,7 +90,9 @@ class HumanLike(Star):
         # 戳一戳
         self.poke_enabled = bool(cfg.get("poke_enabled", True))   # 主动戳人
         self.poke_prob = float(cfg.get("poke_prob", 0.03))
-        self.poke_react = bool(cfg.get("poke_react", True))       # 被戳反应
+        self.poke_tool_enabled = bool(cfg.get("poke_tool_enabled", True))  # 给 AI 注册戳一戳工具
+        self.poke_react = bool(cfg.get("poke_react", True))       # 被戳是否反应
+        self.poke_react_use_llm = bool(cfg.get("poke_react_use_llm", True))  # 被戳反应是否走 AI（否则用预置文本）
         self.poke_back_prob = float(cfg.get("poke_back_prob", 0.35))  # 被戳后戳回去的概率
 
         # 引用回复
@@ -449,6 +451,26 @@ class HumanLike(Star):
         self._mark_bot_action(event, "poke")
         asyncio.create_task(self._do_poke(event))
 
+
+    # ============================ AI 主动戳一戳工具 ============================
+    @filter.llm_tool(name="poke_user")
+    async def poke_user(self, event: AstrMessageEvent):
+        '''戳一戳当前对话的对方。当你想用一个调皮的小动作逗对方、催对方回消息、或单纯想引起对方注意时调用。这是动作不是发文字。
+        '''
+        if not self.poke_tool_enabled:
+            return "(戳一戳功能已关闭)"
+        if event.get_platform_name() != "aiocqhttp":
+            return "(当前平台不支持戳一戳)"
+        try:
+            group_id = getattr(event.message_obj, "group_id", None)
+            user_id = event.get_sender_id()
+            ok = await self._send_poke(event.bot, group_id, user_id)
+            return "(你戳了戳对方一下)" if ok else "(戳一戳没发出去)"
+        except Exception as e:
+            from astrbot.api import logger as _lg
+            _lg.warning(f"[alive] llm_tool poke failed: {e}")
+            return "(戳一戳失败了)"
+
     # ============================ 被戳一戳事件监听 ============================
     @filter.event_message_type(EventMessageType.ALL)
     async def on_poke_received(self, event: AstrMessageEvent):
@@ -473,19 +495,50 @@ class HumanLike(Star):
         poker_id = raw.get("user_id")  # 戳 bot 的人
         client = event.bot
 
+        # 1) 小概率先戳回去（纯动作，与下面 AI 说话互不影响）
+        try:
+            if random.random() < self.poke_back_prob:
+                await asyncio.sleep(random.uniform(0.4, 1.0))
+                await self._send_poke(client, group_id, poker_id)
+                logger.info("[alive] 已戳回去")
+        except Exception as e:
+            logger.warning(f"[alive] 戳回去失败: {e}")
+
+        # 2) 把「被戳」作为一条事件交给 AI，结合当前会话上下文自然回应（并记入历史）
+        if self.poke_react_use_llm:
+            try:
+                provider = self.context.get_using_provider(umo=event.unified_msg_origin)
+            except Exception:
+                provider = None
+            if provider is not None:
+                try:
+                    uid = event.unified_msg_origin
+                    cid = await self.context.conversation_manager.get_curr_conversation_id(uid)
+                    conversation = (
+                        await self.context.conversation_manager.get_conversation(uid, cid)
+                        if cid else None
+                    )
+                    await asyncio.sleep(random.uniform(0.4, 1.2))
+                    yield event.request_llm(
+                        prompt=(
+                            "[系统事件：对方刚刚用 QQ 的「戳一戳」戳了你一下。"
+                            "请结合当前对话氛围，像真人被戳时那样自然、简短地回应一句，"
+                            "不要太长，也不要解释这是系统事件。]"
+                        ),
+                        conversation=conversation,
+                    )
+                    logger.info("[alive] 被戳 → 已交给 LLM 生成反应")
+                    return
+                except Exception as e:
+                    logger.warning(f"[alive] 被戳 LLM 反应失败，回退预置文本: {e}")
+
+        # 3) 回退：没配 provider / 关闭了 LLM / 出错 → 预置文本
         try:
             await asyncio.sleep(random.uniform(0.5, 2))
             await self._send_text(client, group_id, poker_id, random.choice(POKE_REACTIONS))
-            logger.info("[alive] 被戳反应已发送")
-
-            if random.random() < 0.75:
+            logger.info("[alive] 被戳反应已发送（预置文本）")
+            if random.random() < 0.6:
                 await asyncio.sleep(random.uniform(0.6, 1.5))
                 await self._send_text(client, group_id, poker_id, self._build_poke_role_reply(event))
-
-            # 小概率戳回去
-            if random.random() < self.poke_back_prob:
-                await asyncio.sleep(random.uniform(0.5, 1.2))
-                await self._send_poke(client, group_id, poker_id)
-                logger.info("[alive] 已戳回去")
         except Exception as e:
             logger.warning(f"[alive] 被戳反应失败: {e}")
