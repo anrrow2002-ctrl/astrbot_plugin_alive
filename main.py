@@ -14,6 +14,11 @@ try:
 except Exception:  # 兼容旧版本
     ProviderRequest = object
 
+try:
+    from astrbot.core.agent.message import TextPart
+except Exception:  # 兼容旧版本
+    TextPart = None
+
 # ----------------------------------------------------------------------------
 # 反悔 / 撤回相关
 # ----------------------------------------------------------------------------
@@ -71,6 +76,25 @@ KAOMOJI_INSTRUCTION = (
     "一条消息里 emoji 和颜文字二选一即可，不要同时堆叠。"
 )
 
+POKE_TOOL_INSTRUCTION = (
+    "\n\n【QQ 戳一戳动作】你有一个可用工具 poke_user，可以真的戳一戳当前对话里的对方。"
+    "当对话氛围适合，比如撒娇、逗对方、催一下、轻轻打断、想用小动作表达亲近时，"
+    "可以主动调用这个工具；不要只用文字写‘戳了戳’，而是调用工具。"
+    "调用后如果还要说话，直接继续说自然台词；不要复述工具返回值，不要解释工具或系统事件。"
+    "严肃问题、用户正在求助或对方明显不想被打扰时，不要调用。"
+)
+
+POKE_TOOL_RESULT_DEFERRED = (
+    "【内部动作已登记：本轮回复发送时会执行一次 QQ 戳一戳。"
+    "不要把这句话或‘我戳了戳你’当成正文发给用户；"
+    "如果还想说话，直接继续自然回复；如果只是想戳一下，可以保持回复很短。】"
+)
+
+POKE_TOOL_RESULT_DONE = (
+    "【内部动作已完成：你已经用 QQ 戳一戳了对方。"
+    "不要把这句话当成正文发给用户。】"
+)
+
 
 @register("astrbot_plugin_alive", "张安若", "让机器人更活人", "0.6.0")
 class HumanLike(Star):
@@ -94,6 +118,10 @@ class HumanLike(Star):
         self.poke_react = bool(cfg.get("poke_react", True))       # 被戳是否反应
         self.poke_react_use_llm = bool(cfg.get("poke_react_use_llm", True))  # 被戳反应是否走 AI（否则用预置文本）
         self.poke_back_prob = float(cfg.get("poke_back_prob", 0.35))  # 被戳后戳回去的概率
+        # 被戳后先等一小会儿：如果用户马上又发文字，就把「戳」合并进下一轮 LLM 上下文，避免两轮回复。
+        self.poke_merge_window = float(cfg.get("poke_merge_window", 2.2))
+        # LLM 工具调用戳一戳时，默认先登记动作，在本轮回复发送前后再执行，减少“工具状态文字”混进正文。
+        self.poke_tool_defer = bool(cfg.get("poke_tool_defer", True))
 
         # 引用回复
         self.quote_enabled = bool(cfg.get("quote_enabled", False))
@@ -102,13 +130,14 @@ class HumanLike(Star):
         self._chat_state = {}
 
     # ------------------------------------------------------------------ state
-    def _get_state(self, event: AstrMessageEvent):
+    def _get_state(self, event: AstrMessageEvent, user_id=None, group_id=None):
         platform = event.get_platform_name()
-        group_id = getattr(event.message_obj, "group_id", None)
+        group_id = group_id if group_id is not None else getattr(event.message_obj, "group_id", None)
+        sender_id = user_id if user_id is not None else event.get_sender_id()
         convo_key = (
             platform,
             str(group_id) if group_id else "private",
-            str(event.get_sender_id()),
+            str(sender_id),
         )
         if convo_key not in self._chat_state:
             self._chat_state[convo_key] = {
@@ -117,8 +146,11 @@ class HumanLike(Star):
                 "last_user_ts": 0.0,
                 "last_bot_ts": 0.0,
                 "last_poke_ts": 0.0,
+                "last_inbound_poke_ts": 0.0,
                 "last_quote_ts": 0.0,
                 "last_regret_ts": 0.0,
+                "pending_inbound_poke": None,
+                "pending_tool_poke": None,
                 "_last_update_ts": 0.0,
             }
         return self._chat_state[convo_key]
@@ -142,6 +174,155 @@ class HumanLike(Star):
         state["last_bot_ts"] = now
         if action != "bot":
             state[f"last_{action}_ts"] = now
+
+    def _append_extra_user_context(self, req: "ProviderRequest", text: str) -> bool:
+        """向当前 LLM 请求追加一段临时用户侧上下文；旧版本 AstrBot 则回退到 system_prompt。"""
+        if not text:
+            return False
+        try:
+            parts = getattr(req, "extra_user_content_parts", None)
+            if parts is not None and TextPart is not None:
+                part = TextPart(text=text)
+                if hasattr(part, "mark_as_temp"):
+                    part = part.mark_as_temp()
+                parts.append(part)
+                return True
+        except Exception as e:
+            logger.debug(f"[alive] 追加临时上下文失败，尝试回退 system_prompt: {e}")
+
+        try:
+            req.system_prompt = (getattr(req, "system_prompt", "") or "") + "\n\n" + text
+            return True
+        except Exception as e:
+            logger.warning(f"[alive] 注入临时上下文失败: {e}")
+            return False
+
+    def _extract_poke_extra_text(self, raw: dict) -> str:
+        """尽量从各 OneBot 实现的扩展字段里捞出 QQ 客户端显示的拍一拍/戳一戳文案。
+
+        OneBot v11 标准戳一戳事件只保证 user_id / target_id / group_id 等字段，
+        不保证携带“拍了拍你的脑袋”这种客户端渲染文案；这里兼容 NapCat、Lagrange
+        或其他实现可能额外透传的字段。
+        """
+        if not isinstance(raw, dict):
+            return ""
+
+        candidate_keys = (
+            "raw_message", "message", "msg", "content", "text",
+            "title", "tips", "tip", "prompt", "action", "suffix",
+            "poke_action", "poke_suffix", "raw_info", "info", "operator_display",
+        )
+        candidates: list[str] = []
+
+        def collect(value, depth: int = 0):
+            if value is None or depth > 2:
+                return
+            if isinstance(value, str):
+                v = value.strip()
+                if v:
+                    candidates.append(v)
+            elif isinstance(value, dict):
+                for key in candidate_keys:
+                    if key in value:
+                        collect(value.get(key), depth + 1)
+            elif isinstance(value, list):
+                for item in value[:6]:
+                    collect(item, depth + 1)
+
+        for key in candidate_keys:
+            if key in raw:
+                collect(raw.get(key))
+
+        # 优先选择看起来像 QQ 客户端提示的文案；否则返回较短的第一个扩展文本。
+        for text in candidates:
+            if any(token in text for token in ["戳", "拍", "摸", "揉", "碰", "敲", "rua", "贴"]):
+                return text[:80]
+        return candidates[0][:80] if candidates else ""
+
+    def _build_poke_event_prompt(self, raw: dict) -> str:
+        extra = self._extract_poke_extra_text(raw)
+        if extra:
+            detail = f"，QQ 客户端显示的动作文案大概是：{extra}"
+        else:
+            detail = ""
+        return (
+            f"[系统事件：对方刚才用 QQ 的「戳一戳/拍一拍」碰了你一下{detail}。"
+            "这不是一条普通文字消息；请把它当成当前对话里的一个小动作，"
+            "结合用户这轮话自然回应。不要解释系统事件，也不要说自己看不到事件。]"
+        )
+
+    def _consume_pending_inbound_poke_for_request(self, event: AstrMessageEvent, req: "ProviderRequest"):
+        state = self._get_state(event)
+        pending = state.get("pending_inbound_poke")
+        if not pending:
+            return
+        now = time.monotonic()
+        ts = float(pending.get("ts", 0.0) or 0.0)
+        # 防止很久以前的戳一戳污染后面的正常对话。
+        if now - ts > max(8.0, float(self.poke_merge_window) + 5.0):
+            state["pending_inbound_poke"] = None
+            return
+        prompt = pending.get("prompt") or ""
+        if self._append_extra_user_context(req, prompt):
+            pending["merged"] = True
+            state["pending_inbound_poke"] = None
+            logger.info("[alive] 被戳事件已合并进下一条用户消息的 LLM 上下文")
+
+    def _set_pending_tool_poke(self, event: AstrMessageEvent) -> str:
+        state = self._get_state(event)
+        token = f"{time.monotonic():.6f}-{random.random():.6f}"
+        state["pending_tool_poke"] = {
+            "ts": time.monotonic(),
+            "token": token,
+        }
+        return token
+
+    async def _fallback_flush_pending_tool_poke(self, event: AstrMessageEvent, token: str):
+        """兜底：如果模型只调用工具但没有产生正文，on_decorating_result 可能不会触发。"""
+        await asyncio.sleep(1.4)
+        state = self._get_state(event)
+        pending = state.get("pending_tool_poke")
+        if not pending or pending.get("token") != token:
+            return
+        state["pending_tool_poke"] = None
+        self._mark_bot_action(event, "poke")
+        await self._do_poke(event, 0.05, 0.25)
+        logger.info("[alive] LLM 工具戳一戳已通过兜底任务发送")
+
+    def _consume_pending_tool_poke(self, event: AstrMessageEvent) -> bool:
+        state = self._get_state(event)
+        pending = state.get("pending_tool_poke")
+        if not pending:
+            return False
+        state["pending_tool_poke"] = None
+        ts = float(pending.get("ts", 0.0) or 0.0)
+        return time.monotonic() - ts <= 30.0
+
+    def _strip_tool_artifacts_from_result(self, result):
+        """兜底清理模型把工具状态原样吐到正文里的情况。"""
+        if not result or not getattr(result, "chain", None):
+            return
+        cleaned = []
+        artifacts = (
+            "内部动作已登记", "内部动作已完成", "你戳了戳对方",
+            "戳一戳没发出去", "戳一戳失败", "poke_user",
+        )
+        for comp in result.chain:
+            text = getattr(comp, "text", None)
+            if text is None:
+                cleaned.append(comp)
+                continue
+            t = text.strip()
+            if t and any(a in t for a in artifacts) and len(t) <= 120:
+                continue
+            # 清理正文里夹带的一小段工具状态，但保留其他自然语言。
+            for a in artifacts:
+                t = t.replace(a, "")
+            if t:
+                comp.text = t.strip(" 　，,。；;（）()【】[]")
+                if comp.text:
+                    cleaned.append(comp)
+        result.chain = cleaned
 
     # --------------------------------------------------------------- helpers
     def _contains_question_like(self, text: str) -> bool:
@@ -227,6 +408,8 @@ class HumanLike(Star):
         if not user_text or self._is_command_like(user_text):
             return False
         if state.get("turns", 0) < 2:
+            return False
+        if state.get("pending_tool_poke"):
             return False
         if state.get("last_poke_ts") and now - float(state["last_poke_ts"]) < 35:
             return False
@@ -358,8 +541,8 @@ class HumanLike(Star):
         except Exception as e:
             logger.warning(f"[alive] 撤回流程失败: {e}")
 
-    async def _do_poke(self, event: AstrMessageEvent):
-        await asyncio.sleep(random.uniform(1, 3))
+    async def _do_poke(self, event: AstrMessageEvent, min_delay: float = 1.0, max_delay: float = 3.0):
+        await asyncio.sleep(random.uniform(min_delay, max_delay))
         try:
             group_id = getattr(event.message_obj, "group_id", None)
             user_id = event.get_sender_id()
@@ -374,18 +557,20 @@ class HumanLike(Star):
     # ================================ LLM 注入 ================================
     @filter.on_llm_request()
     async def inject_emoji_instruction(self, event: AstrMessageEvent, req: "ProviderRequest"):
-        """把 emoji / 颜文字的使用交给 LLM 自行根据对话氛围判断，而不是事后规则注入。"""
-        if not (self.emoji_enabled or self.kaomoji_enabled):
-            return
+        """注入稳定风格指令，并把短时间内的戳一戳事件合并到当前 LLM 请求。"""
         try:
             extra = ""
             if self.emoji_enabled:
                 extra += EMOJI_INSTRUCTION
             if self.kaomoji_enabled:
                 extra += KAOMOJI_INSTRUCTION
-            req.system_prompt = (getattr(req, "system_prompt", "") or "") + extra
+            if self.poke_tool_enabled:
+                extra += POKE_TOOL_INSTRUCTION
+            if extra:
+                req.system_prompt = (getattr(req, "system_prompt", "") or "") + extra
+            self._consume_pending_inbound_poke_for_request(event, req)
         except Exception as e:
-            logger.warning(f"[alive] 注入表达风格指令失败: {e}")
+            logger.warning(f"[alive] 注入表达风格 / 戳一戳上下文失败: {e}")
 
     # ============================ on_decorating_result ========================
     @filter.on_decorating_result()
@@ -451,21 +636,41 @@ class HumanLike(Star):
         self._mark_bot_action(event, "poke")
         asyncio.create_task(self._do_poke(event))
 
+    @filter.on_decorating_result()
+    async def flush_pending_tool_poke(self, event: AstrMessageEvent):
+        if event.get_platform_name() != "aiocqhttp":
+            return
+        if not self._consume_pending_tool_poke(event):
+            return
+        result = event.get_result()
+        self._strip_tool_artifacts_from_result(result)
+        self._mark_bot_action(event, "poke")
+        asyncio.create_task(self._do_poke(event, 0.15, 0.7))
+        logger.info("[alive] LLM 工具戳一戳已并入本轮回复流程")
+
 
     # ============================ AI 主动戳一戳工具 ============================
     @filter.llm_tool(name="poke_user")
     async def poke_user(self, event: AstrMessageEvent):
-        '''戳一戳当前对话的对方。当你想用一个调皮的小动作逗对方、催对方回消息、或单纯想引起对方注意时调用。这是动作不是发文字。
+        '''真实执行 QQ 戳一戳当前对话的对方。适合在撒娇、逗人、催一下、表达亲近或轻轻打断时主动调用。
+        这是动作，不是文字；调用后不要把工具返回值复述给用户。
         '''
         if not self.poke_tool_enabled:
             return "(戳一戳功能已关闭)"
         if event.get_platform_name() != "aiocqhttp":
             return "(当前平台不支持戳一戳)"
         try:
+            if self.poke_tool_defer:
+                token = self._set_pending_tool_poke(event)
+                asyncio.create_task(self._fallback_flush_pending_tool_poke(event, token))
+                return POKE_TOOL_RESULT_DEFERRED
+
             group_id = getattr(event.message_obj, "group_id", None)
             user_id = event.get_sender_id()
             ok = await self._send_poke(event.bot, group_id, user_id)
-            return "(你戳了戳对方一下)" if ok else "(戳一戳没发出去)"
+            if ok:
+                self._mark_bot_action(event, "poke")
+            return POKE_TOOL_RESULT_DONE if ok else "(戳一戳没发出去)"
         except Exception as e:
             from astrbot.api import logger as _lg
             _lg.warning(f"[alive] llm_tool poke failed: {e}")
@@ -492,8 +697,35 @@ class HumanLike(Star):
             return
 
         group_id = raw.get("group_id")
-        poker_id = raw.get("user_id")  # 戳 bot 的人
+        poker_id = raw.get("user_id") or event.get_sender_id()  # 戳 bot 的人
         client = event.bot
+        state = self._get_state(event, user_id=poker_id, group_id=group_id)
+
+        # 先把「被戳」登记为一个可合并的小动作。
+        # 如果用户戳完马上补一句话，on_llm_request 会把这个系统事件塞进那一轮请求里，
+        # 这样 AI 看到的是“戳 + 文字”同一轮互动，而不是先单独回一次戳、再回一次文字。
+        token = f"{time.monotonic():.6f}-{random.random():.6f}"
+        state["pending_inbound_poke"] = {
+            "ts": time.monotonic(),
+            "token": token,
+            "prompt": self._build_poke_event_prompt(raw),
+            "merged": False,
+        }
+        state["last_inbound_poke_ts"] = time.monotonic()
+
+        merge_window = max(0.0, float(self.poke_merge_window))
+        if merge_window > 0:
+            await asyncio.sleep(merge_window)
+            pending = state.get("pending_inbound_poke")
+            if not pending or pending.get("token") != token:
+                logger.info("[alive] 被戳事件已被下一条消息消费，跳过单独回应")
+                return
+            if pending.get("merged"):
+                state["pending_inbound_poke"] = None
+                logger.info("[alive] 被戳事件已合并，跳过单独回应")
+                return
+            # 超过等待窗口仍没有用户补充文字，才按“单独戳了 bot”处理。
+            state["pending_inbound_poke"] = None
 
         # 1) 小概率先戳回去（纯动作，与下面 AI 说话互不影响）
         try:
@@ -520,11 +752,7 @@ class HumanLike(Star):
                     )
                     await asyncio.sleep(random.uniform(0.4, 1.2))
                     yield event.request_llm(
-                        prompt=(
-                            "[系统事件：对方刚刚用 QQ 的「戳一戳」戳了你一下。"
-                            "请结合当前对话氛围，像真人被戳时那样自然、简短地回应一句，"
-                            "不要太长，也不要解释这是系统事件。]"
-                        ),
+                        prompt=self._build_poke_event_prompt(raw),
                         conversation=conversation,
                     )
                     logger.info("[alive] 被戳 → 已交给 LLM 生成反应")
