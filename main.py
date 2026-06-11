@@ -77,26 +77,34 @@ KAOMOJI_INSTRUCTION = (
 )
 
 POKE_TOOL_INSTRUCTION = (
-    "\n\n【QQ 戳一戳动作】你有一个可用工具 poke_user，可以真的戳一戳当前对话里的对方。"
-    "当对话氛围适合，比如撒娇、逗对方、催一下、轻轻打断、想用小动作表达亲近时，"
-    "可以主动调用这个工具；不要只用文字写‘戳了戳’，而是调用工具。"
-    "调用后如果还要说话，直接继续说自然台词；不要复述工具返回值，不要解释工具或系统事件。"
-    "严肃问题、用户正在求助或对方明显不想被打扰时，不要调用。"
+    "\n\n【QQ 戳一戳动作】你可以像真人一样使用 QQ 戳一戳，但它只能作为“正文之外的小动作”，"
+    "不能替代正常回复。判断适合撒娇、逗对方、轻轻哄人、催一下或表达亲近时，"
+    "先写自然台词，再在正文最后单独写 <poke_user/> 作为动作标记。"
+    "重要：严禁只输出 <poke_user/>，也不要只调用动作不说话；至少要有一句角色自然台词。"
+    "不要写‘我戳了戳你’，不要解释标记，标记会被系统隐藏。"
+    "严肃问题、用户正在求助、线下模式、代码/插件排错、长篇分析、对方明显不想被打扰时，不要使用。"
 )
 
 POKE_TOOL_RESULT_DEFERRED = (
     "【内部动作已登记：本轮回复发送时会执行一次 QQ 戳一戳。"
     "不要把这句话或‘我戳了戳你’当成正文发给用户；"
-    "如果还想说话，直接继续自然回复；如果只是想戳一下，可以保持回复很短。】"
+    "现在必须继续用角色口吻输出至少一句自然台词，不能只做动作。】"
 )
 
 POKE_TOOL_RESULT_DONE = (
     "【内部动作已完成：你已经用 QQ 戳一戳了对方。"
-    "不要把这句话当成正文发给用户。】"
+    "不要把这句话当成正文发给用户；现在继续输出至少一句自然台词。】"
+)
+
+POKE_INLINE_MARKERS = (
+    "<poke_user/>",
+    "<poke_user>",
+    "[poke_user]",
+    "【poke_user】",
 )
 
 
-@register("astrbot_plugin_alive", "张安若", "让机器人更活人", "0.6.0")
+@register("astrbot_plugin_alive", "张安若", "让机器人更活人", "0.6.1-poke-guard")
 class HumanLike(Star):
     def __init__(self, context: Context, config: dict | None = None):
         super().__init__(context)
@@ -122,6 +130,9 @@ class HumanLike(Star):
         self.poke_merge_window = float(cfg.get("poke_merge_window", 2.2))
         # LLM 工具调用戳一戳时，默认先登记动作，在本轮回复发送前后再执行，减少“工具状态文字”混进正文。
         self.poke_tool_defer = bool(cfg.get("poke_tool_defer", True))
+        # 防止“只戳一戳不说话”的空回复。默认启用：AI 只能用隐藏标记申请戳一戳，插件在有正文时才执行。
+        self.poke_require_text = bool(cfg.get("poke_require_text", True))
+        self.poke_marker_enabled = bool(cfg.get("poke_marker_enabled", True))
 
         # 引用回复
         self.quote_enabled = bool(cfg.get("quote_enabled", False))
@@ -278,16 +289,14 @@ class HumanLike(Star):
         return token
 
     async def _fallback_flush_pending_tool_poke(self, event: AstrMessageEvent, token: str):
-        """兜底：如果模型只调用工具但没有产生正文，on_decorating_result 可能不会触发。"""
+        """兜底：如果模型只调用工具但没有产生正文，不再单独发戳，避免“动作型空回复”。"""
         await asyncio.sleep(1.4)
         state = self._get_state(event)
         pending = state.get("pending_tool_poke")
         if not pending or pending.get("token") != token:
             return
         state["pending_tool_poke"] = None
-        self._mark_bot_action(event, "poke")
-        await self._do_poke(event, 0.05, 0.25)
-        logger.info("[alive] LLM 工具戳一戳已通过兜底任务发送")
+        logger.info("[alive] LLM 只调用了 poke_user 但没有正文，已取消纯戳一戳，避免空回复")
 
     def _consume_pending_tool_poke(self, event: AstrMessageEvent) -> bool:
         state = self._get_state(event)
@@ -324,7 +333,56 @@ class HumanLike(Star):
                     cleaned.append(comp)
         result.chain = cleaned
 
+    def _strip_inline_poke_markers_from_result(self, result) -> bool:
+        """把模型输出的 <poke_user/> 隐藏标记从正文里删掉，并返回是否出现过标记。"""
+        if not result or not getattr(result, "chain", None):
+            return False
+        has_marker = False
+        cleaned = []
+        for comp in result.chain:
+            text = getattr(comp, "text", None)
+            if text is None:
+                cleaned.append(comp)
+                continue
+            t = text
+            for marker in POKE_INLINE_MARKERS:
+                if marker in t:
+                    has_marker = True
+                    t = t.replace(marker, "")
+            t = t.strip()
+            if t:
+                comp.text = t
+                cleaned.append(comp)
+        result.chain = cleaned
+        return has_marker
+
+    def _result_has_visible_text(self, result) -> bool:
+        """判断清理工具痕迹后，最终是否还有用户能看到的自然文本。"""
+        if not result or not getattr(result, "chain", None):
+            return False
+        for comp in result.chain:
+            text = getattr(comp, "text", None)
+            if isinstance(text, str) and text.strip():
+                return True
+        return False
+
     # --------------------------------------------------------------- helpers
+    def _is_serious_or_offline_context(self, text: str) -> bool:
+        """这些场景不适合用戳一戳：线下模式、技术排错、长分析、文档/法务/论文等。"""
+        t = (text or "").lower()
+        if not t:
+            return False
+        hard_words = (
+            "线下模式", "现实模式", "offline", "严肃", "认真点", "别闹", "不要戳", "别戳",
+            "代码", "bug", "报错", "插件", "配置", "日志", "接口", "token", "api",
+            "论文", "文献", "理论", "模型", "框架", "数据", "问卷", "量表",
+            "合同", "协议", "法务", "律师", "起草", "修改意见",
+        )
+        if any(w in t for w in hard_words):
+            return True
+        # 超长用户消息多数是求助/分析，不适合用纯小动作打断。
+        return len(t) > 120
+
     def _contains_question_like(self, text: str) -> bool:
         if "?" in text or "？" in text:
             return True
@@ -415,9 +473,9 @@ class HumanLike(Star):
             return False
         if state.get("last_bot_ts") and now - float(state["last_bot_ts"]) < 8:
             return False
-        if state.get("last_user_ts") and now - float(state["last_user_ts"]) < 7:
-            return False
-        if state.get("last_user_ts") and now - float(state["last_user_ts"]) > 35:
+        # 注意：这里运行在 on_decorating_result 阶段，_update_context 刚把 last_user_ts 刷成当前时间。
+        # 因此不能再用 now - last_user_ts 判断“用户刚发完多久”，否则主动戳一戳会永远被挡掉。
+        if self._is_serious_or_offline_context(user_text):
             return False
 
         score = 0
@@ -466,37 +524,84 @@ class HumanLike(Star):
         return random.choice(HUMAN_FILLS)
 
     # ----------------------------------------------------- 低层发送 / 戳一戳
+    def _get_group_id(self, event: AstrMessageEvent):
+        """兼容不同 aiocqhttp/OneBot 实现的群号字段。"""
+        group_id = getattr(event.message_obj, "group_id", None)
+        if group_id:
+            return group_id
+        raw = getattr(event.message_obj, "raw_message", None)
+        if isinstance(raw, dict):
+            return raw.get("group_id")
+        return None
+
     async def _send_text(self, client, group_id, user_id, text: str):
         if group_id:
             return await client.api.call_action("send_group_msg", group_id=int(group_id), message=text)
         return await client.api.call_action("send_private_msg", user_id=int(user_id), message=text)
 
-    async def _send_poke(self, client, group_id, user_id):
-        """主动戳一戳，兼容 napcat / lagrange / go-cqhttp 多种 action 名。"""
+    def _onebot_action_ok(self, ret) -> bool:
+        """
+        AstrBot 的 call_action 会把请求交给 OneBot 协议端。
+        有些协议端失败时不抛异常，而是返回 {status: failed, retcode: 非0}。
+        所以不能只看“没报错”，必须检查返回值。
+        """
+        if ret is None:
+            # NapCat 的 send_poke 文档写响应数据为空；None 通常可视为成功。
+            return True
+        if not isinstance(ret, dict):
+            return True
+
+        status = str(ret.get("status", "")).lower()
+        retcode = ret.get("retcode", ret.get("code", None))
+
+        if status in {"failed", "fail", "error"}:
+            return False
+        if retcode is not None:
+            try:
+                if int(retcode) != 0:
+                    return False
+            except Exception:
+                pass
+        return True
+
+    def _poke_action_candidates(self, group_id, user_id):
+        """
+        不同 OneBot 协议端的戳一戳 API 名不同：
+        - Lagrange 常见：group_poke / friend_poke
+        - NapCat 扩展：send_poke，可带 group_id；不带 group_id 走 friend_poke
+        这里优先用更明确的 group_poke/friend_poke，再回退 send_poke。
+        """
         uid = int(user_id)
         if group_id:
             gid = int(group_id)
-            for action, kw in (
-                ("send_poke", {"group_id": gid, "user_id": uid}),
+            return (
                 ("group_poke", {"group_id": gid, "user_id": uid}),
+                ("send_poke", {"group_id": gid, "user_id": uid}),
                 ("send_group_poke", {"group_id": gid, "user_id": uid}),
-            ):
-                try:
-                    await client.api.call_action(action, **kw)
+            )
+        return (
+            ("friend_poke", {"user_id": uid}),
+            ("send_poke", {"user_id": uid}),
+            ("send_friend_poke", {"user_id": uid}),
+        )
+
+    async def _send_poke(self, client, group_id, user_id):
+        """主动戳一戳，兼容 NapCat / Lagrange，并校验 OneBot 返回值。"""
+        last_errors = []
+        for action, kw in self._poke_action_candidates(group_id, user_id):
+            try:
+                ret = await client.api.call_action(action, **kw)
+                logger.info(f"[alive] 尝试戳一戳 action={action}, params={kw}, ret={ret}")
+                if self._onebot_action_ok(ret):
+                    logger.info(f"[alive] 戳一戳成功 action={action}")
                     return True
-                except Exception:
-                    continue
-        else:
-            for action, kw in (
-                ("send_poke", {"user_id": uid}),
-                ("friend_poke", {"user_id": uid}),
-                ("send_friend_poke", {"user_id": uid}),
-            ):
-                try:
-                    await client.api.call_action(action, **kw)
-                    return True
-                except Exception:
-                    continue
+                last_errors.append(f"{action} 返回失败: {ret}")
+            except Exception as e:
+                last_errors.append(f"{action} 异常: {repr(e)}")
+                logger.debug(f"[alive] 戳一戳 action={action} 失败: {e}")
+                continue
+
+        logger.warning("[alive] 主动戳一戳失败，所有候选 action 都不可用或返回失败：" + " | ".join(last_errors))
         return False
 
     # ------------------------------------------------------------- regret 流程
@@ -544,7 +649,7 @@ class HumanLike(Star):
     async def _do_poke(self, event: AstrMessageEvent, min_delay: float = 1.0, max_delay: float = 3.0):
         await asyncio.sleep(random.uniform(min_delay, max_delay))
         try:
-            group_id = getattr(event.message_obj, "group_id", None)
+            group_id = self._get_group_id(event)
             user_id = event.get_sender_id()
             ok = await self._send_poke(event.bot, group_id, user_id)
             if ok:
@@ -553,6 +658,32 @@ class HumanLike(Star):
                 logger.warning("[alive] 主动戳一戳失败：所有 action 都不被支持")
         except Exception as e:
             logger.warning(f"[alive] 主动戳一戳失败: {e}")
+
+    @filter.command("poke_test")
+    async def cmd_poke_test(self, event: AstrMessageEvent):
+        """手动测试当前协议端到底支持哪一个戳一戳 action。"""
+        if event.get_platform_name() != "aiocqhttp":
+            yield event.plain_result("当前平台不是 aiocqhttp，不能测试 QQ 戳一戳。")
+            return
+
+        group_id = self._get_group_id(event)
+        user_id = event.get_sender_id()
+        lines = [f"开始测试戳一戳：group_id={group_id or 'private'}, user_id={user_id}"]
+
+        for action, kw in self._poke_action_candidates(group_id, user_id):
+            try:
+                ret = await event.bot.api.call_action(action, **kw)
+                ok = self._onebot_action_ok(ret)
+                lines.append(f"{'✅' if ok else '❌'} {action} params={kw} ret={ret}")
+                if ok:
+                    lines.append(f"可用 action：{action}")
+                    break
+            except Exception as e:
+                lines.append(f"❌ {action} params={kw} error={repr(e)}")
+        else:
+            lines.append("没有测试出可用 action。请看 AstrBot/NapCat/Lagrange 控制台日志里的详细错误。")
+
+        yield event.plain_result("\n".join(lines))
 
     # ================================ LLM 注入 ================================
     @filter.on_llm_request()
@@ -573,6 +704,36 @@ class HumanLike(Star):
             logger.warning(f"[alive] 注入表达风格 / 戳一戳上下文失败: {e}")
 
     # ============================ on_decorating_result ========================
+    @filter.on_decorating_result()
+    async def flush_inline_poke_marker(self, event: AstrMessageEvent):
+        """AI 用 <poke_user/> 申请戳一戳：只有有正文时才执行，避免“只戳不说”的空回复。"""
+        if not self.poke_marker_enabled or event.get_platform_name() != "aiocqhttp":
+            return
+
+        result = event.get_result()
+        if not result or not getattr(result, "chain", None):
+            return
+
+        has_marker = self._strip_inline_poke_markers_from_result(result)
+        if not has_marker:
+            return
+
+        # 严肃/线下/技术场景即便模型写了标记，也直接吞掉，不执行。
+        state = self._get_state(event)
+        user_text = (getattr(event, "message_str", "") or "").strip() or state.get("last_user_text", "")
+        if self._is_serious_or_offline_context(user_text):
+            logger.info("[alive] 当前场景不适合戳一戳，已忽略 <poke_user/>")
+            return
+
+        if not self._result_has_visible_text(result):
+            # 极端情况：模型只输出了 <poke_user/>。补一个很短的安全文本，避免用户端空回。
+            result.chain = [Plain(self._build_poke_role_reply(event))]
+            logger.info("[alive] 检测到纯 <poke_user/>，已补短文本避免空回复")
+
+        self._mark_bot_action(event, "poke")
+        asyncio.create_task(self._do_poke(event, 0.15, 0.7))
+        logger.info("[alive] <poke_user/> 标记已转换为真实戳一戳")
+
     @filter.on_decorating_result()
     async def maybe_regret(self, event: AstrMessageEvent):
         state = self._update_context(event)
@@ -644,13 +805,17 @@ class HumanLike(Star):
             return
         result = event.get_result()
         self._strip_tool_artifacts_from_result(result)
+        if self.poke_require_text and not self._result_has_visible_text(result):
+            logger.info("[alive] poke_user 工具调用没有正文，已取消执行戳一戳，避免空回复")
+            return
         self._mark_bot_action(event, "poke")
         asyncio.create_task(self._do_poke(event, 0.15, 0.7))
         logger.info("[alive] LLM 工具戳一戳已并入本轮回复流程")
 
 
     # ============================ AI 主动戳一戳工具 ============================
-    @filter.llm_tool(name="poke_user")
+    # 0.6.1 起默认不再注册为 LLM Tool，避免模型“只调用工具不输出正文”造成空回复。
+    # 如果你一定要恢复工具调用，把下一行注释改回 @filter.llm_tool(name="poke_user")。
     async def poke_user(self, event: AstrMessageEvent):
         '''真实执行 QQ 戳一戳当前对话的对方。适合在撒娇、逗人、催一下、表达亲近或轻轻打断时主动调用。
         这是动作，不是文字；调用后不要把工具返回值复述给用户。
